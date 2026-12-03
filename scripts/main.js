@@ -35,6 +35,15 @@ const MIN_SOUND_INTERVAL = 60;
 const SOUND_VOLUME_MIN = 0.05;
 const SOUND_VOLUME_RANGE = 0.2;
 
+// Настройки одометра. Пробег хранится в градусах во флаге пользователя,
+// а в километры переводится только при показе. Поэтому смена диаметра
+// штурвала в настройках пересчитывает весь накопленный путь задним числом.
+// Сохраняем не чаще одного раза в ODOMETER_SAVE_DELAY мс во время вращения
+// и обязательно — когда штурвал остановился.
+const ODOMETER_FLAG = "odometer";
+const ODOMETER_SAVE_DELAY = 3000;
+const DEFAULT_WHEEL_DIAMETER = 1;
+
 // --------------------------------------------------
 // Ссылки на HTML-элементы штурвала
 // --------------------------------------------------
@@ -96,6 +105,25 @@ let soundTemplate = null;
 let soundAccumulator = 0;
 let lastSoundTime = 0;
 
+// --------------------------------------------------
+// Одометр: личный пробег штурвала каждого игрока
+// --------------------------------------------------
+
+// odometerElement — латунная табличка под штурвалом с собственным пробегом.
+// leaderboardElement — раскрывающийся по клику список всех рулевых.
+let odometerElement = null;
+let odometerTextElement = null;
+let leaderboardElement = null;
+
+// Путь проходит три стадии: unsaved — накручено, но ещё не отправлено;
+// saving — отправлено, ждём подтверждения Foundry; затем значение уже лежит
+// во флаге пользователя. Показываем сумму всех трёх, чтобы цифры не
+// «проваливались» назад, пока запрос в пути.
+let unsavedOdometerDegrees = 0;
+let savingOdometerDegrees = 0;
+let odometerSaveInFlight = false;
+let lastOdometerSave = 0;
+
 // Ограничитель частоты сети и очередь обновлений документа токена.
 let lastNetworkUpdate = 0;
 let warnedNoToken = false;
@@ -113,6 +141,44 @@ let pendingLockCompletion = null;
 // Для каждого удалённо вращаемого токена храним текущий и целевой угол.
 const remoteRotations = new Map();
 let remoteAnimationFrame = null;
+
+Hooks.once("init", () => {
+    // Диаметр общий для всего мира, поэтому соревнование честное: у всех
+    // игроков градусы переводятся в километры по одной и той же формуле.
+    game.settings.register(MODULE_ID, "wheelDiameter", {
+        name: "Диаметр штурвала (м)",
+        hint: "Используется для пересчёта оборотов в километры. Настоящий корабельный штурвал — около 1 м.",
+        scope: "world",
+        config: true,
+        type: Number,
+        range: { min: 0.3, max: 3, step: 0.1 },
+        default: DEFAULT_WHEEL_DIAMETER,
+        onChange: () => renderOdometer()
+    });
+
+    // Единицы — личная настройка каждого игрока (scope: "client"): это только
+    // способ показа, сам пробег хранится в градусах и от неё не зависит.
+    // По умолчанию модуль сам определяет систему по настройкам Foundry.
+    game.settings.register(MODULE_ID, "unitSystem", {
+        name: "Единицы пробега",
+        hint: "«Авто» берёт систему единиц из настроек игровой системы (например, метрическую настройку D&D 5e).",
+        scope: "client",
+        config: true,
+        type: String,
+        choices: {
+            auto: "Авто (по настройкам Foundry)",
+            metric: "Метрические: м, км",
+            imperial: "Имперские: футы, мили"
+        },
+        default: "auto",
+        onChange: () => renderOdometer()
+    });
+});
+
+// Когда другой игрок сохраняет свой пробег, обновляем открытую таблицу лидеров.
+Hooks.on("updateUser", (user, change) => {
+    if (change.flags?.[MODULE_ID] !== undefined) renderOdometer();
+});
 
 // Промежуточный угол передаётся через флаг TokenDocument, а не через rotation.
 // Поэтому Foundry не меняет mesh параллельно с нашим интерполятором и не
@@ -249,9 +315,70 @@ function toggleWheel() {
         touchAction: "none"
     });
 
+    // Табличка одометра висит под штурвалом. Она дочерний элемент контейнера,
+    // поэтому перемещается вместе с ним без отдельной логики.
+    odometerElement = document.createElement("div");
+    Object.assign(odometerElement.style, {
+        position: "absolute",
+        top: "calc(100% + 4px)",
+        left: "50%",
+        transform: "translateX(-50%)",
+        padding: "2px 8px",
+        whiteSpace: "nowrap",
+        fontFamily: "monospace",
+        fontSize: `${getOdometerFontSize()}px`,
+        color: "#f3dca2",
+        background: "linear-gradient(#5a4220, #3a2a12)",
+        border: "1px solid rgba(210, 170, 90, 0.8)",
+        borderRadius: "4px",
+        boxShadow: "0 0 4px black",
+        cursor: "pointer"
+    });
+    odometerElement.title = "Пробег штурвала. Нажмите, чтобы увидеть таблицу рулевых";
+
+    leaderboardElement = document.createElement("div");
+    Object.assign(leaderboardElement.style, {
+        position: "absolute",
+        top: "calc(100% + 4px)",
+        left: "50%",
+        transform: "translateX(-50%)",
+        minWidth: "100%",
+        padding: "4px 8px",
+        display: "none",
+        fontFamily: "monospace",
+        fontSize: "12px",
+        color: "#f3dca2",
+        background: "rgba(30, 22, 10, 0.95)",
+        border: "1px solid rgba(210, 170, 90, 0.8)",
+        borderRadius: "4px",
+        boxShadow: "0 0 4px black"
+    });
+
+    // Клик по табличке раскрывает/скрывает таблицу. pointerdown гасим, чтобы
+    // нажатие не воспринималось как начало какого-либо действия со штурвалом.
+    odometerElement.addEventListener("pointerdown", (event) => event.stopPropagation());
+    odometerElement.addEventListener("click", () => {
+        const hidden = leaderboardElement.style.display === "none";
+        leaderboardElement.style.display = hidden ? "block" : "none";
+        renderOdometer();
+    });
+
+    // Иконка из Font Awesome, который уже встроен в Foundry: та же, что на
+    // кнопке «Открыть штурвал», и того же цвета, что текст таблички.
+    const odometerIcon = document.createElement("i");
+    odometerIcon.className = "fas fa-dharmachakra";
+    odometerIcon.style.marginRight = "6px";
+
+    // Отдельный span для цифр: при обновлении меняем только его текст,
+    // а иконка и таблица лидеров остаются нетронутыми.
+    odometerTextElement = document.createElement("span");
+
+    odometerElement.append(odometerIcon, odometerTextElement, leaderboardElement);
+
     // Сначала собираем структуру элементов, затем добавляем её на страницу.
-    wheelElement.append(wheelBodyElement, handleElement, resizeElement);
+    wheelElement.append(wheelBodyElement, handleElement, resizeElement, odometerElement);
     document.body.appendChild(wheelElement);
+    renderOdometer();
 
     // Pointer Events одинаково работают с мышью, пером и сенсорным экраном.
     wheelBodyElement.addEventListener("pointerdown", beginRotation);
@@ -264,10 +391,14 @@ function closeWheel() {
     // заканчиваем активное действие пользователя.
     cancelInertia(true);
     finishInteraction(false);
+    saveOdometer();
     wheelElement?.remove();
     wheelElement = null;
     wheelBodyElement = null;
     handleElement = null;
+    odometerElement = null;
+    odometerTextElement = null;
+    leaderboardElement = null;
     soundTemplate = null;
     soundAccumulator = 0;
     wheelVelocity = 0;
@@ -462,6 +593,7 @@ function resizeWheel(event) {
     wheelElement.style.height = `${wheelSize}px`;
     handleElement.style.width = `${wheelSize * 0.15}px`;
     handleElement.style.height = `${wheelSize * 0.15}px`;
+    odometerElement.style.fontSize = `${getOdometerFontSize()}px`;
 }
 
 function rotateWheel(event) {
@@ -484,6 +616,8 @@ function rotateWheel(event) {
 
     wheelBodyElement.style.transform = `rotate(${wheelRotation}deg)`;
     addSoundMovement(deltaDegrees);
+    // Пробег считаем всегда — даже без выделенного токена важно само вращение.
+    addOdometerMovement(deltaDegrees);
 
     if (activeToken && activeTokenRotation !== null) {
         // Локально меняем mesh каждый кадр — это даёт мгновенную плавную реакцию.
@@ -538,6 +672,10 @@ function finishInteraction(allowInertia) {
         wheelVelocity = 0;
         return;
     }
+
+    // Отпускание штурвала — естественный момент записать накрученный путь.
+    // Если дальше запустится инерция, её путь сохранится отдельно.
+    saveOdometer();
 
     // На внешнем хостинге короткий жест может закончиться раньше ответа о
     // блокировке. Запоминаем результат и завершим его сразу после подтверждения.
@@ -596,6 +734,7 @@ function startInertia() {
             cancelInertia(false);
             persistFinalRotation(token, rotation, sessionId);
             rotationSessionId = null;
+            saveOdometer();
             return;
         }
 
@@ -604,6 +743,8 @@ function startInertia() {
         wheelRotation += deltaDegrees;
         wheelBodyElement.style.transform = `rotate(${wheelRotation}deg)`;
         addSoundMovement(deltaDegrees);
+        // Инерция — тоже честно накрученный путь.
+        addOdometerMovement(deltaDegrees);
 
         if (inertiaToken && inertiaTokenRotation !== null) {
             inertiaTokenRotation += deltaDegrees;
@@ -633,6 +774,9 @@ function cancelInertia(persist) {
         persistFinalRotation(token, rotation, rotationSessionId);
         rotationSessionId = null;
     }
+
+    // Инерцию прервали новым захватом или закрытием — путь сохраняем в любом случае.
+    saveOdometer();
 }
 
 function persistFinalRotation(token, rotation, sessionId = rotationSessionId) {
@@ -836,6 +980,9 @@ function abortLocalRotationForPilotLock() {
     }
 
     if (wheelBodyElement) wheelBodyElement.style.cursor = "grab";
+
+    // Управление токеном потеряно, но штурвал-то крутили — путь засчитываем.
+    saveOdometer();
 }
 
 function applyRemoteRotation(token, rotation, final, continuous, sessionId) {
@@ -948,6 +1095,222 @@ function addSoundMovement(deltaDegrees) {
     const clickSound = soundTemplate.cloneNode();
     clickSound.volume = SOUND_VOLUME_MIN + Math.random() * SOUND_VOLUME_RANGE;
     clickSound.play().catch(() => {});
+}
+
+// --------------------------------------------------
+// Одометр
+// --------------------------------------------------
+
+function addOdometerMovement(deltaDegrees) {
+    // Как и звук, считаем абсолютный путь: вращение в обе стороны наматывает
+    // километры одинаково.
+    unsavedOdometerDegrees += Math.abs(deltaDegrees);
+    renderOdometer();
+
+    // Во время долгого вращения периодически сохраняем результат, чтобы при
+    // закрытии вкладки потерялись максимум последние несколько секунд.
+    if (performance.now() - lastOdometerSave >= ODOMETER_SAVE_DELAY) saveOdometer();
+}
+
+async function saveOdometer() {
+    // Одновременно идёт только одна запись: иначе два запроса могли бы прочитать
+    // одно и то же старое значение и одна прибавка потерялась бы.
+    if (odometerSaveInFlight || unsavedOdometerDegrees <= 0) return;
+
+    const amount = unsavedOdometerDegrees;
+    unsavedOdometerDegrees = 0;
+    savingOdometerDegrees = amount;
+    odometerSaveInFlight = true;
+    lastOdometerSave = performance.now();
+
+    try {
+        // Каждый игрок пишет только во флаг своего пользователя. Права ГМа для
+        // этого не нужны, а гонок между игроками не бывает.
+        const saved = getSavedOdometer(game.user);
+        await game.user.setFlag(MODULE_ID, ODOMETER_FLAG, saved + amount);
+    } catch (error) {
+        // При ошибке возвращаем путь в несохранённый — попробуем в следующий раз.
+        unsavedOdometerDegrees += amount;
+        console.error(`${MODULE_ID} | Не удалось сохранить пробег штурвала`, error);
+    } finally {
+        savingOdometerDegrees = 0;
+        odometerSaveInFlight = false;
+        renderOdometer();
+
+        // Пока шла запись, штурвал мог успеть остановиться. Тогда остаток
+        // сохраняем сразу, а не ждём следующего вращения.
+        const wheelMoving = interactionMode === "rotate" || inertiaFrame !== null;
+        if (unsavedOdometerDegrees > 0 && !wheelMoving) saveOdometer();
+    }
+}
+
+function getSavedOdometer(user) {
+    const value = user.getFlag(MODULE_ID, ODOMETER_FLAG);
+    return Number.isFinite(value) ? value : 0;
+}
+
+function getOdometerDegrees(user) {
+    // Для себя показываем ещё и не сохранённый путь — цифры крутятся вживую.
+    // Чужой пробег видим только сохранённым.
+    const saved = getSavedOdometer(user);
+    if (user.id !== game.user.id) return saved;
+    return saved + savingOdometerDegrees + unsavedOdometerDegrees;
+}
+
+function degreesToMeters(degrees) {
+    // Путь точки на ободе = число оборотов × длина окружности (π × диаметр).
+    const diameter = game.settings.get(MODULE_ID, "wheelDiameter") ?? DEFAULT_WHEEL_DIAMETER;
+    return (degrees / 360) * Math.PI * diameter;
+}
+
+function isImperialWorld() {
+    // 1. Ручной выбор в настройках модуля важнее любой автоматики.
+    const choice = game.settings.get(MODULE_ID, "unitSystem");
+    if (choice === "metric") return false;
+    if (choice === "imperial") return true;
+
+    // 2. В D&D 5e есть отдельная настройка «метрические единицы длины».
+    //    Проверяем, что она зарегистрирована: в других системах её нет.
+    if (game.settings.settings.has("dnd5e.metricLengthUnits")) {
+        return !game.settings.get("dnd5e", "metricLengthUnits");
+    }
+
+    // 3. Иначе смотрим, в чём игровая система по умолчанию меряет сетку.
+    //    Сцену не берём: у разных сцен единицы бывают разными, и счётчик
+    //    «прыгал» бы между футами и метрами при переходе со сцены на сцену.
+    const gridUnits = String(game.system.grid?.units ?? "").trim().toLowerCase();
+    return /^(ft|feet|foot|mi|mile|miles|yd|yards?|фт|фут|миль)/.test(gridUnits);
+}
+
+// Ступени показа: для каждой единицы — до какого значения ею пользоваться
+// и сколько знаков после запятой показывать. Знаков меньше, чем больше число,
+// поэтому длина надписи остаётся примерно одинаковой: 3,1 м → 250 м → 1,25 км.
+const METRIC_STEPS = [
+    { unit: "м", factor: 1, below: 10, digits: 1 },
+    { unit: "м", factor: 1, below: 1000, digits: 0 },
+    { unit: "км", factor: 1000, below: 10, digits: 2 },
+    { unit: "км", factor: 1000, below: 100, digits: 1 },
+    { unit: "км", factor: 1000, below: Infinity, digits: 0 }
+];
+
+const IMPERIAL_STEPS = [
+    { unit: "фт", factor: 0.3048, below: 10, digits: 1 },
+    { unit: "фт", factor: 0.3048, below: 5280, digits: 0 },
+    { unit: "миль", factor: 1609.344, below: 10, digits: 2 },
+    { unit: "миль", factor: 1609.344, below: 100, digits: 1 },
+    { unit: "миль", factor: 1609.344, below: Infinity, digits: 0 }
+];
+
+function formatDistance(degrees) {
+    const meters = degreesToMeters(degrees);
+    const steps = isImperialWorld() ? IMPERIAL_STEPS : METRIC_STEPS;
+
+    // Пустой пробег показываем просто «0 м», без «0,0».
+    if (meters <= 0) return `0 ${steps[0].unit}`;
+
+    // Берём первую ступень, в которую значение помещается ПОСЛЕ округления.
+    // Иначе 999,7 м превратилось бы в «1000 м» вместо «1,00 км».
+    const step = steps.find(({ factor, below, digits }) => {
+        const rounded = Number((meters / factor).toFixed(digits));
+        return rounded < below;
+    });
+
+    // Intl.NumberFormat ставит разделители по языку Foundry: «1 234,5» для
+    // русского, «1,234.5» для английского. Одинаковое число знаков после
+    // запятой не даёт цифрам дёргаться во время вращения.
+    const formatter = new Intl.NumberFormat(game.i18n.lang, {
+        minimumFractionDigits: step.digits,
+        maximumFractionDigits: step.digits
+    });
+    return `${formatter.format(meters / step.factor)} ${step.unit}`;
+}
+
+function renderOdometer() {
+    if (!odometerElement) return;
+
+    odometerTextElement.textContent = formatDistance(getOdometerDegrees(game.user));
+
+    if (leaderboardElement.style.display !== "none") renderLeaderboard();
+}
+
+function renderLeaderboard() {
+    // Показываем всех, кто хоть раз крутил штурвал, от лучшего к худшему.
+    const sailors = game.users
+        .map((user) => ({ user, degrees: getOdometerDegrees(user) }))
+        .filter(({ degrees }) => degrees > 0)
+        .sort((a, b) => b.degrees - a.degrees);
+
+    // Имена вставляем через textContent, а не innerHTML: имя пользователя —
+    // произвольный текст, и в нём не должна выполняться разметка.
+    leaderboardElement.replaceChildren();
+
+    const title = document.createElement("div");
+    title.textContent = "Судовой журнал рулевых";
+    Object.assign(title.style, { fontWeight: "bold", marginBottom: "2px" });
+    leaderboardElement.appendChild(title);
+
+    if (!sailors.length) {
+        const empty = document.createElement("div");
+        empty.textContent = "Штурвал ещё никто не крутил";
+        leaderboardElement.appendChild(empty);
+        return;
+    }
+
+    sailors.forEach(({ user, degrees }, index) => {
+        const row = document.createElement("div");
+        Object.assign(row.style, {
+            display: "flex",
+            gap: "8px",
+            justifyContent: "space-between",
+            fontWeight: user.id === game.user.id ? "bold" : "normal"
+        });
+
+        const name = document.createElement("span");
+        // В V13 user.color — объект Color, у которого есть строковое поле css.
+        const nameColor = user.color?.css ?? String(user.color ?? "");
+        name.style.color = nameColor;
+        // Обводка контрастного цвета: тёмным именам — светлая, светлым — тёмная.
+        // Так и чёрное, и жёлтое имя читаются на тёмно-коричневой подложке.
+        name.style.textShadow = getOutlineShadow(isDarkColor(nameColor) ? "#f3dca2" : "#000");
+        name.textContent = `${index + 1}. ${user.name}`;
+
+        const distance = document.createElement("span");
+        distance.textContent = formatDistance(degrees);
+
+        row.append(name, distance);
+        leaderboardElement.appendChild(row);
+    });
+}
+
+function isDarkColor(cssColor) {
+    // Ожидаем hex вида #rgb или #rrggbb — именно так Foundry хранит цвет игрока.
+    // Для неизвестного формата считаем цвет тёмным: светлая обводка безопаснее.
+    let hex = String(cssColor).trim().replace(/^#/, "");
+    if (hex.length === 3) hex = [...hex].map((char) => char + char).join("");
+    if (!/^[0-9a-f]{6}$/i.test(hex)) return true;
+
+    const [r, g, b] = [0, 2, 4].map((offset) => parseInt(hex.slice(offset, offset + 2), 16) / 255);
+    // Воспринимаемая яркость: глаз сильнее всего реагирует на зелёный
+    // и слабее всего — на синий, отсюда разные коэффициенты.
+    const brightness = 0.299 * r + 0.587 * g + 0.114 * b;
+    return brightness < 0.5;
+}
+
+function getOutlineShadow(color) {
+    // CSS не умеет обводить текст снаружи напрямую, поэтому рисуем четыре
+    // тени со сдвигом в 1px во все стороны и одну мягкую — вокруг.
+    return [
+        `-1px -1px 0 ${color}`,
+        `1px -1px 0 ${color}`,
+        `-1px 1px 0 ${color}`,
+        `1px 1px 0 ${color}`,
+        `0 0 2px ${color}`
+    ].join(", ");
+}
+
+function getOdometerFontSize() {
+    // Табличка масштабируется вместе со штурвалом, но не становится нечитаемой.
+    return Math.max(11, Math.round(wheelSize * 0.075));
 }
 
 function getWheelCenter() {
