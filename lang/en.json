@@ -34,6 +34,12 @@
         "Metric": "Metric: m, km",
         "Imperial": "Imperial: feet, miles"
       }
+    },
+    "Skins": {
+      "Button": "Change wheel",
+      "WindowTitle": "Ship wheels",
+      "Empty": "No wheels found",
+      "LoadFailed": "Couldn't load the list of wheels"
     }
   }
 }

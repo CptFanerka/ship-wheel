@@ -1,0 +1,12 @@
+[
+  {
+    "id": "classic",
+    "image": "assets/wheel.webp",
+    "sound": "assets/sounds/wheel1.mp3",
+    "name": {
+      "en": "Classic",
+      "ru": "Классический",
+      "uk": "Класичний"
+    }
+  }
+]

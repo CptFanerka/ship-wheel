@@ -44,6 +44,15 @@ const ODOMETER_FLAG = "odometer";
 const ODOMETER_SAVE_DELAY = 3000;
 const DEFAULT_WHEEL_DIAMETER = 1;
 
+// Скины штурвала. Список лежит в отдельном JSON-файле, чтобы новый штурвал
+// можно было добавить без правки кода: картинка, звук и одна запись в файле.
+// Пути в нём указываются от корня модуля. Звук необязателен: если его нет,
+// играет стандартный щелчок.
+const SKINS_FILE = `modules/${MODULE_ID}/assets/skins/skins.json`;
+const DEFAULT_SKIN_ID = "classic";
+const DEFAULT_SKIN_IMAGE = "assets/wheel.webp";
+const DEFAULT_SKIN_SOUND = "assets/sounds/wheel1.mp3";
+
 // --------------------------------------------------
 // Ссылки на HTML-элементы штурвала
 // --------------------------------------------------
@@ -177,6 +186,23 @@ Hooks.once("init", () => {
         default: "auto",
         onChange: () => renderOdometer()
     });
+
+    // Выбранный скин штурвала. У каждого игрока свой (scope: "client"),
+    // в общем окне настроек не показывается (config: false) — его меняют
+    // через окно «Сменить штурвал» в судовом журнале.
+    game.settings.register(MODULE_ID, "wheelSkin", {
+        scope: "client",
+        config: false,
+        type: String,
+        default: DEFAULT_SKIN_ID,
+        onChange: () => applySkin()
+    });
+});
+
+// Список скинов читаем один раз, когда игра готова. К моменту, когда игрок
+// откроет штурвал, он уже будет загружен.
+Hooks.once("ready", () => {
+    loadSkins();
 });
 
 // Когда другой игрок сохраняет свой пробег, обновляем открытую таблицу лидеров.
@@ -259,8 +285,9 @@ function toggleWheel() {
 
     // Шаблон звука клонируется для каждого щелчка. Так несколько коротких
     // звуков могут накладываться друг на друга без обрыва предыдущего.
-    soundTemplate = new Audio(`modules/${MODULE_ID}/assets/sounds/wheel1.mp3`);
-    soundTemplate.preload = "auto";
+    // Звук щелчка берётся из выбранного скина (или стандартный, если у скина
+    // своего звука нет).
+    loadSkinSound();
 
     wheelElement = document.createElement("div");
     wheelBodyElement = document.createElement("div");
@@ -283,7 +310,7 @@ function toggleWheel() {
         inset: "0",
         width: "100%",
         height: "100%",
-        backgroundImage: `url('modules/${MODULE_ID}/assets/wheel.webp')`,
+        backgroundImage: `url('${getSkinImagePath()}')`,
         backgroundSize: "contain",
         backgroundRepeat: "no-repeat",
         backgroundPosition: "center",
@@ -1269,8 +1296,6 @@ function renderLeaderboard() {
         const empty = document.createElement("div");
         empty.textContent = t("Leaderboard.Empty");
         leaderboardElement.appendChild(empty);
-        positionLeaderboard();
-        return;
     }
 
     sailors.forEach(({ user, degrees }, index) => {
@@ -1304,6 +1329,9 @@ function renderLeaderboard() {
         row.append(place, name, distance);
         leaderboardElement.appendChild(row);
     });
+
+    // Кнопка выбора штурвала — внизу журнала, под списком рулевых.
+    leaderboardElement.appendChild(createSkinsButton());
 
     // Высота таблицы известна только после заполнения, поэтому сторону
     // раскрытия выбираем в самом конце.
@@ -1369,4 +1397,145 @@ function t(key) {
 function clamp(value, minimum, maximum) {
     // Универсальное ограничение числа заданным диапазоном.
     return Math.min(maximum, Math.max(minimum, value));
+}
+// --------------------------------------------------
+// Скины штурвала
+// --------------------------------------------------
+
+// Загруженный список скинов: [{ id, image, sound?, name }]. Пока файл не прочитан,
+// здесь пусто, и штурвал показывает классическую картинку.
+let skins = [];
+
+async function loadSkins() {
+    try {
+        const response = await fetch(SKINS_FILE);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+
+        // Берём только записи, у которых есть id и картинка: опечатка в одной
+        // строке файла не должна ломать весь список.
+        skins = Array.isArray(data)
+            ? data.filter((skin) => typeof skin?.id === "string" && typeof skin?.image === "string")
+            : [];
+    } catch (error) {
+        console.error(`${MODULE_ID} | Не удалось загрузить список скинов`, error);
+        ui.notifications.warn(t("Skins.LoadFailed"));
+        skins = [];
+    }
+
+    // Список мог загрузиться уже после того, как штурвал открыли.
+    applySkin();
+}
+
+function getActiveSkin() {
+    // Если выбранный скин удалили из файла, откатываемся к классическому.
+    const selectedId = game.settings.get(MODULE_ID, "wheelSkin");
+    return skins.find((skin) => skin.id === selectedId)
+        ?? skins.find((skin) => skin.id === DEFAULT_SKIN_ID)
+        ?? null;
+}
+
+function getSkinImagePath(skin = getActiveSkin()) {
+    return `modules/${MODULE_ID}/${skin?.image ?? DEFAULT_SKIN_IMAGE}`;
+}
+
+function getSkinSoundPath(skin = getActiveSkin()) {
+    // У скина может не быть своего звука — тогда стандартный щелчок штурвала.
+    const sound = typeof skin?.sound === "string" && skin.sound ? skin.sound : DEFAULT_SKIN_SOUND;
+    return `modules/${MODULE_ID}/${sound}`;
+}
+
+function loadSkinSound() {
+    // Готовим «образец» звука: при каждом щелчке он копируется через
+    // cloneNode, чтобы быстрые щелчки могли звучать одновременно.
+    soundTemplate = new Audio(getSkinSoundPath());
+    soundTemplate.preload = "auto";
+}
+
+function getSkinLabel(skin) {
+    // Название может быть строкой или объектом с переводами: { "en": ..., "ru": ... }.
+    // Ищем язык Foundry, затем английский, затем показываем id.
+    if (typeof skin.name === "string") return skin.name;
+    return skin.name?.[game.i18n.lang] ?? skin.name?.en ?? skin.id;
+}
+
+function applySkin() {
+    // Скин меняют, пока штурвал открыт: сразу обновляем и картинку, и звук.
+    // Если штурвал закрыт, всё подхватится при следующем открытии.
+    if (!wheelBodyElement) return;
+    wheelBodyElement.style.backgroundImage = `url('${getSkinImagePath()}')`;
+    loadSkinSound();
+}
+
+function createSkinsButton() {
+    // Обычная кнопка Foundry выбилась бы из стиля журнала, поэтому это div,
+    // оформленный под его текст.
+    const button = document.createElement("div");
+    button.setAttribute("role", "button");
+    button.textContent = t("Skins.Button");
+    Object.assign(button.style, {
+        marginTop: "4px",
+        paddingTop: "4px",
+        borderTop: "1px solid rgba(210, 170, 90, 0.4)",
+        textAlign: "center",
+        cursor: "pointer",
+        opacity: "0.8"
+    });
+
+    button.addEventListener("mouseenter", () => { button.style.opacity = "1"; });
+    button.addEventListener("mouseleave", () => { button.style.opacity = "0.8"; });
+    button.addEventListener("click", (event) => {
+        // Иначе клик дойдёт до таблички и свернёт журнал.
+        event.stopPropagation();
+        SkinPicker.open();
+    });
+    return button;
+}
+
+const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
+
+// Окно выбора штурвала. Сетка карточек с превью; клик по карточке сразу
+// применяет скин, а окно остаётся открытым, чтобы можно было сравнить.
+class SkinPicker extends HandlebarsApplicationMixin(ApplicationV2) {
+    static DEFAULT_OPTIONS = {
+        id: `${MODULE_ID}-skin-picker`,
+        classes: [MODULE_ID],
+        position: { width: 420, height: "auto" },
+        window: {
+            title: "SHIP_WHEEL.Skins.WindowTitle",
+            icon: "fas fa-dharmachakra"
+        },
+        actions: {
+            selectSkin: SkinPicker.#onSelectSkin
+        }
+    };
+
+    static PARTS = {
+        main: { template: `modules/${MODULE_ID}/templates/skin-picker.hbs` }
+    };
+
+    // Окно одно на клиента: повторное нажатие кнопки поднимает уже открытое.
+    static open() {
+        const existing = foundry.applications.instances.get(`${MODULE_ID}-skin-picker`);
+        if (existing) return existing.bringToFront();
+        new SkinPicker().render(true);
+    }
+
+    async _prepareContext(options) {
+        const active = getActiveSkin();
+        return {
+            skins: skins.map((skin) => ({
+                id: skin.id,
+                src: getSkinImagePath(skin),
+                label: getSkinLabel(skin),
+                active: skin.id === active?.id
+            }))
+        };
+    }
+
+    static async #onSelectSkin(event, target) {
+        // Внутри действий this — это само окно.
+        await game.settings.set(MODULE_ID, "wheelSkin", target.dataset.skinId);
+        this.render();
+    }
 }

@@ -1,0 +1,12 @@
+{{!-- Сетка доступных штурвалов. Клик по карточке выбирает скин (действие selectSkin). --}}
+<div class="ship-wheel-skins">
+  {{#each skins}}
+  <button type="button" class="ship-wheel-skin {{#if active}}active{{/if}}"
+          data-action="selectSkin" data-skin-id="{{id}}" aria-pressed="{{active}}">
+    <img src="{{src}}" alt="{{label}}">
+    <span>{{label}}</span>
+  </button>
+  {{else}}
+  <p>{{localize "SHIP_WHEEL.Skins.Empty"}}</p>
+  {{/each}}
+</div>
