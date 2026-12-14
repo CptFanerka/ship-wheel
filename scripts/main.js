@@ -1560,17 +1560,28 @@ class EmbeddedWheel {
     // Все обработчики событий вешаются с этим сигналом: destroy() снимает их разом.
     #abort = new AbortController();
     #options;
-    #skin;
     #body;
     #value;
     #min;
     #max;
     #disabled;
+    #readOnly;
 
-    // Состояние перетаскивания.
+    // Состояние перетаскивания. Скорость — в единицах значения в секунду.
     #dragging = false;
     #lastAngle = 0;
-    #valueAtDragStart = 0;
+    #lastMoveTime = 0;
+    #velocity = 0;
+    #valueAtStart = 0;
+
+    // true с момента, как игрок взялся за штурвал, и до полной остановки.
+    // Нужно, чтобы перехват докручивающегося штурвала считался тем же
+    // движением, и чтобы на каждый onStart пришёл ровно один onEnd.
+    #pending = false;
+
+    // Номер кадра анимации: инерция или плавный переход к значению.
+    // Одновременно идёт только что-то одно.
+    #frame = null;
 
     // Звук щелчков — как у основного штурвала, но со своим счётчиком.
     #soundTemplate = null;
@@ -1584,34 +1595,50 @@ class EmbeddedWheel {
 
         this.#options = {
             value: 0,
-            min: -Infinity,
-            max: Infinity,
+            min: null,
+            max: null,
+            wrap: false,
+            snap: null,
             ratio: 1,
-            step: 1,
-            largeStep: 10,
+            step: null,
+            largeStep: null,
+            inertia: false,
+            friction: INERTIA_FRICTION,
             size: 160,
             skin: null,
+            image: null,
             sound: true,
             odometer: false,
             disabled: false,
+            readOnly: false,
+            onStart: null,
             onInput: null,
             onChange: null,
+            onEnd: null,
             ...options
         };
 
+        // Шаг клавиш по умолчанию: шаг фиксированных положений, если он задан, иначе 1.
+        this.#options.step ??= this.#options.snap ?? 1;
+        this.#options.largeStep ??= this.#options.step * 10;
+
         this.#min = Number.isFinite(this.#options.min) ? this.#options.min : -Infinity;
         this.#max = Number.isFinite(this.#options.max) ? this.#options.max : Infinity;
-        this.#value = clamp(Number(this.#options.value) || 0, this.#min, this.#max);
+        this.#value = this.#normalize(Number(this.#options.value) || 0);
         this.#disabled = Boolean(this.#options.disabled);
+        this.#readOnly = Boolean(this.#options.readOnly);
 
-        // Явно указанный скин, иначе тот, что выбрал игрок для основного штурвала.
-        this.#skin = skins.find((skin) => skin.id === this.#options.skin) ?? getActiveSkin();
+        // Картинка и звук: явно переданные пути, иначе из скина. Скин — указанный
+        // в опциях, иначе тот, что игрок выбрал для основного штурвала.
+        const skin = skins.find((entry) => entry.id === this.#options.skin) ?? getActiveSkin();
+        const image = this.#options.image ?? getSkinImagePath(skin);
 
-        this.element = this.#createElement();
+        this.element = this.#createElement(image);
         container.appendChild(this.element);
 
-        if (this.#options.sound) {
-            this.#soundTemplate = new Audio(getSkinSoundPath(this.#skin));
+        const sound = this.#options.sound;
+        if (sound) {
+            this.#soundTemplate = new Audio(typeof sound === "string" ? sound : getSkinSoundPath(skin));
             this.#soundTemplate.preload = "auto";
         }
 
@@ -1624,47 +1651,119 @@ class EmbeddedWheel {
         return this.#value;
     }
 
-    // Программная установка значения не вызывает onInput и onChange: модуль
-    // и так знает, какое значение он поставил.
-    setValue(value) {
-        this.#value = clamp(Number(value) || 0, this.#min, this.#max);
+    // Программная установка значения не вызывает колбэки: модуль и так знает,
+    // какое значение поставил. animate: true — плавный поворот, например чтобы
+    // показать движение штурвала, пришедшее от другого игрока.
+    setValue(value, { animate = false } = {}) {
+        const target = this.#normalize(Number(value) || 0);
+        this.#stopFrame();
+        if (animate) {
+            this.#animateTo(target, { silent: true });
+            return;
+        }
+        this.#value = target;
         this.#render();
     }
 
     setLimits(min, max) {
         this.#min = Number.isFinite(min) ? min : -Infinity;
         this.#max = Number.isFinite(max) ? max : Infinity;
-        this.#value = clamp(this.#value, this.#min, this.#max);
+        this.#value = this.#normalize(this.#value);
         this.#render();
     }
 
     setDisabled(disabled) {
         this.#disabled = Boolean(disabled);
+        if (this.#disabled) this.#cancelInteraction();
+        this.#render();
+    }
+
+    setReadOnly(readOnly) {
+        this.#readOnly = Boolean(readOnly);
+        if (this.#readOnly) this.#cancelInteraction();
         this.#render();
     }
 
     destroy() {
+        this.#stopFrame();
         this.#abort.abort();
         this.element.remove();
         if (this.#options.odometer) saveOdometer();
     }
 
-    // ---------- Внутреннее ----------
+    // ---------- Значение ----------
 
-    #createElement() {
+    get #wraps() {
+        // Кольцевой режим работает только при заданных пределах: значение
+        // проходит через край и появляется с другой стороны (359° → 0°).
+        return this.#options.wrap && Number.isFinite(this.#min) && Number.isFinite(this.#max) && this.#max > this.#min;
+    }
+
+    #normalize(value) {
+        if (!this.#wraps) return clamp(value, this.#min, this.#max);
+        const range = this.#max - this.#min;
+        return this.#min + ((((value - this.#min) % range) + range) % range);
+    }
+
+    #snapped(value) {
+        // Ближайшее фиксированное положение. Сетка отсчитывается от min, если он
+        // задан: при min = 5 и snap = 10 положения будут 5, 15, 25…
+        const snap = this.#options.snap;
+        if (!(snap > 0)) return this.#normalize(value);
+        const base = Number.isFinite(this.#min) ? this.#min : 0;
+        return this.#normalize(base + Math.round((value - base) / snap) * snap);
+    }
+
+    #distance(from, to) {
+        // Насколько повернуть от from к to. В кольцевом режиме — по короткой
+        // дуге: от 350° к 10° это +20°, а не −340°.
+        let delta = to - from;
+        if (this.#wraps) {
+            const range = this.#max - this.#min;
+            delta = ((((delta + range / 2) % range) + range) % range) - range / 2;
+        }
+        return delta;
+    }
+
+    // Единственное место, где значение меняется от действий игрока или анимации.
+    // Возвращает true, если штурвал действительно повернулся (не упёрся в предел).
+    #move(valueDelta, source, { silent = false } = {}) {
+        const before = this.#value;
+        this.#value = this.#normalize(before + valueDelta);
+
+        // В кольцевом режиме штурвал никогда не упирается, поэтому реальный
+        // поворот равен запрошенному. Иначе — сколько вышло до предела.
+        const delta = this.#wraps ? valueDelta : this.#value - before;
+        if (delta === 0) return false;
+
+        // Звук и пробег — по повороту самого штурвала, с учётом ratio.
+        const wheelDelta = delta * this.#options.ratio;
+        this.#playSound(wheelDelta);
+        if (this.#options.odometer) addOdometerMovement(wheelDelta);
+
+        this.#render();
+        if (!silent) this.#options.onInput?.(this.#value, { delta, source });
+        return true;
+    }
+
+    // ---------- Отрисовка ----------
+
+    #createElement(image) {
         const { signal } = this.#abort;
+        const autoSize = this.#options.size === "auto";
         const size = `${this.#options.size}px`;
 
         // Внешний элемент принимает фокус и клавиши. role="slider" и aria-атрибуты
         // нужны экранным читалкам: для них штурвал — обычный ползунок.
         const element = document.createElement("div");
         element.className = "ship-wheel-embedded";
-        element.tabIndex = 0;
         element.setAttribute("role", "slider");
         Object.assign(element.style, {
             position: "relative",
-            width: size,
-            height: size,
+            // size: "auto" — штурвал занимает всю ширину контейнера и остаётся круглым.
+            width: autoSize ? "100%" : size,
+            height: autoSize ? "auto" : size,
+            aspectRatio: "1",
             touchAction: "none",
             userSelect: "none",
             outline: "none"
@@ -1675,7 +1774,7 @@ class EmbeddedWheel {
         Object.assign(this.#body.style, {
             position: "absolute",
             inset: "0",
-            backgroundImage: `url('${getSkinImagePath(this.#skin)}')`,
+            backgroundImage: `url('${image}')`,
             backgroundSize: "contain",
             backgroundRepeat: "no-repeat",
             backgroundPosition: "center"
@@ -1691,16 +1790,24 @@ class EmbeddedWheel {
     }
 
     #render() {
+        const interactive = !this.#disabled && !this.#readOnly;
+
         // ratio — сколько градусов поворачивается штурвал на единицу значения.
         this.#body.style.transform = `rotate(${this.#value * this.#options.ratio}deg)`;
-        this.#body.style.cursor = this.#disabled ? "not-allowed" : (this.#dragging ? "grabbing" : "grab");
+        this.#body.style.cursor = !interactive ? "default" : (this.#dragging ? "grabbing" : "grab");
+        // Выключенный штурвал тускнеет. «Только смотреть» выглядит как обычный —
+        // так удобно показывать чужой штурвал.
         this.element.style.opacity = this.#disabled ? "0.5" : "1";
+        this.element.tabIndex = interactive ? 0 : -1;
 
         this.element.setAttribute("aria-valuenow", String(this.#value));
         this.element.setAttribute("aria-disabled", String(this.#disabled));
+        this.element.setAttribute("aria-readonly", String(this.#readOnly));
         if (Number.isFinite(this.#min)) this.element.setAttribute("aria-valuemin", String(this.#min));
         if (Number.isFinite(this.#max)) this.element.setAttribute("aria-valuemax", String(this.#max));
     }
+
+    // ---------- Указатель ----------
 
     #pointerAngle(event) {
         // Угол указателя относительно центра штурвала, в радианах.
@@ -1712,15 +1819,25 @@ class EmbeddedWheel {
     }
 
     #onPointerDown(event) {
-        if (this.#disabled || event.button !== 0) return;
+        if (this.#disabled || this.#readOnly || event.button !== 0) return;
         event.preventDefault();
         this.element.focus();
         this.element.setPointerCapture(event.pointerId);
 
+        // Схватили штурвал на ходу — инерция или доводка останавливаются, а
+        // начало прошлого движения не теряется: onChange сообщит путь целиком.
+        this.#stopFrame();
+        const continuing = this.#pending;
+        if (!continuing) this.#valueAtStart = this.#value;
+        this.#pending = true;
+
         this.#dragging = true;
         this.#lastAngle = this.#pointerAngle(event);
-        this.#valueAtDragStart = this.#value;
+        this.#lastMoveTime = performance.now();
+        this.#velocity = 0;
         this.#render();
+        // Перехват — продолжение того же движения, второй onStart не нужен.
+        if (!continuing) this.#options.onStart?.(this.#value);
     }
 
     #onPointerMove(event) {
@@ -1728,9 +1845,16 @@ class EmbeddedWheel {
 
         const angle = this.#pointerAngle(event);
         const wheelDelta = normalizeRadians(angle - this.#lastAngle) * 180 / Math.PI;
+        const now = performance.now();
+        const elapsed = Math.max((now - this.#lastMoveTime) / 1000, 1 / 240);
         this.#lastAngle = angle;
+        this.#lastMoveTime = now;
 
-        this.#changeValueBy(wheelDelta / this.#options.ratio);
+        const valueDelta = wheelDelta / this.#options.ratio;
+        // Сглаживаем скорость так же, как основной штурвал: шум событий указателя
+        // иначе делал бы инерцию дёрганой.
+        this.#velocity = this.#velocity * 0.65 + (valueDelta / elapsed) * 0.35;
+        this.#move(valueDelta, "pointer");
     }
 
     #onPointerUp(event) {
@@ -1741,47 +1865,133 @@ class EmbeddedWheel {
         }
         this.#render();
 
-        // onChange — один раз, когда игрок отпустил штурвал, и только если
-        // значение действительно изменилось.
-        if (this.#value !== this.#valueAtDragStart) this.#options.onChange?.(this.#value);
-        if (this.#options.odometer) saveOdometer();
+        // Если перед отпусканием указатель стоял на месте, крутить дальше нечего.
+        const stillMoving = performance.now() - this.#lastMoveTime < 100;
+        const wheelSpeed = Math.abs(this.#velocity * this.#options.ratio);
+        if (this.#options.inertia && stillMoving && wheelSpeed >= INERTIA_START_SPEED) {
+            this.#startInertia();
+        } else {
+            this.#settle();
+        }
     }
 
-    #onKeyDown(event) {
-        if (this.#disabled) return;
+    #cancelInteraction() {
+        // Штурвал выключили посреди вращения: отпускаем его. onChange не
+        // сообщаем — движение прервано, — но onEnd обязателен в паре с onStart.
+        this.#dragging = false;
+        this.#stopFrame();
+        if (this.#pending) {
+            this.#pending = false;
+            this.#options.onEnd?.(this.#value);
+        }
+    }
 
-        // Shift — крупный шаг. Home/End — к пределам, если они заданы.
+    // ---------- Клавиши ----------
+
+    #onKeyDown(event) {
+        if (this.#disabled || this.#readOnly) return;
+
+        // Shift — крупный шаг. Home/End — к пределам, если они есть и значение
+        // не кольцевое (у кольца нет «края»).
         const step = event.shiftKey ? this.#options.largeStep : this.#options.step;
-        let target = null;
-        if (event.key === "ArrowRight" || event.key === "ArrowUp") target = this.#value + step;
-        else if (event.key === "ArrowLeft" || event.key === "ArrowDown") target = this.#value - step;
-        else if (event.key === "Home" && Number.isFinite(this.#min)) target = this.#min;
-        else if (event.key === "End" && Number.isFinite(this.#max)) target = this.#max;
-        if (target === null) return;
+        let delta = null;
+        if (event.key === "ArrowRight" || event.key === "ArrowUp") delta = step;
+        else if (event.key === "ArrowLeft" || event.key === "ArrowDown") delta = -step;
+        else if (event.key === "Home" && Number.isFinite(this.#min) && !this.#wraps) delta = this.#min - this.#value;
+        else if (event.key === "End" && Number.isFinite(this.#max) && !this.#wraps) delta = this.#max - this.#value;
+        if (delta === null) return;
 
         // Иначе стрелки прокрутят окно или переключат что-то в Foundry.
         event.preventDefault();
         event.stopPropagation();
 
-        const before = this.#value;
-        this.#changeValueBy(target - this.#value);
-        if (this.#value !== before) this.#options.onChange?.(this.#value);
+        // Если штурвал ещё докручивался после отпускания, останавливаем его;
+        // onChange сообщит путь от начала того движения.
+        this.#stopFrame();
+        const wasPending = this.#pending;
+        const from = wasPending ? this.#valueAtStart : this.#value;
+        this.#pending = false;
+
+        // С фиксированными положениями клавиши переводят ровно на соседнее.
+        const target = this.#snapped(this.#value + delta);
+        this.#move(this.#distance(this.#value, target), "keyboard");
+        if (this.#value !== from) this.#options.onChange?.(this.#value, { from });
+        if (wasPending) this.#options.onEnd?.(this.#value);
     }
 
-    #changeValueBy(valueDelta) {
-        const before = this.#value;
-        this.#value = clamp(this.#value + valueDelta, this.#min, this.#max);
-        if (this.#value === before) return;
+    // ---------- Инерция и доводка ----------
 
-        // Звук и пробег считаем по реальному повороту штурвала: у предела
-        // штурвал упирается и больше не щёлкает.
-        const wheelDelta = (this.#value - before) * this.#options.ratio;
-        this.#playSound(wheelDelta);
-        if (this.#options.odometer) addOdometerMovement(wheelDelta);
+    #startInertia() {
+        let lastTime = performance.now();
+        const tick = (now) => {
+            const elapsed = Math.min((now - lastTime) / 1000, 0.05);
+            lastTime = now;
 
-        this.#render();
-        this.#options.onInput?.(this.#value);
+            const moved = this.#move(this.#velocity * elapsed, "inertia");
+            this.#velocity *= Math.exp(-this.#options.friction * elapsed);
+
+            // Остановка: упёрлись в предел или скорость упала до порога.
+            const wheelSpeed = Math.abs(this.#velocity * this.#options.ratio);
+            if (!moved || wheelSpeed < INERTIA_STOP_SPEED) {
+                this.#frame = null;
+                this.#settle();
+                return;
+            }
+            this.#frame = requestAnimationFrame(tick);
+        };
+        this.#frame = requestAnimationFrame(tick);
     }
+
+    #settle() {
+        // После отпускания (или конца инерции) доводим до ближайшего
+        // фиксированного положения, если они заданы, и только потом сообщаем
+        // итог через onChange.
+        const target = this.#snapped(this.#value);
+        if (target !== this.#value) {
+            this.#animateTo(target, { source: "snap", done: () => this.#finish() });
+        } else {
+            this.#finish();
+        }
+    }
+
+    #finish() {
+        this.#pending = false;
+        if (this.#value !== this.#valueAtStart) {
+            this.#options.onChange?.(this.#value, { from: this.#valueAtStart });
+        }
+        this.#options.onEnd?.(this.#value);
+        if (this.#options.odometer) saveOdometer();
+    }
+
+    #animateTo(target, { source = "animation", silent = false, done = null } = {}) {
+        // Плавное приближение: за каждый кадр проходим часть оставшегося пути.
+        // Через ~0,3 с разница становится незаметной, и значение встаёт точно.
+        let lastTime = performance.now();
+        const tick = (now) => {
+            const elapsed = Math.min((now - lastTime) / 1000, 0.05);
+            lastTime = now;
+
+            const remaining = this.#distance(this.#value, target);
+            if (Math.abs(remaining) < 0.01) {
+                this.#move(remaining, source, { silent });
+                this.#value = target;
+                this.#render();
+                this.#frame = null;
+                done?.();
+                return;
+            }
+            this.#move(remaining * Math.min(1, elapsed * 12), source, { silent });
+            this.#frame = requestAnimationFrame(tick);
+        };
+        this.#frame = requestAnimationFrame(tick);
+    }
+
+    #stopFrame() {
+        if (this.#frame !== null) cancelAnimationFrame(this.#frame);
+        this.#frame = null;
+    }
+
+    // ---------- Звук ----------
 
     #playSound(wheelDelta) {
         if (!this.#soundTemplate) return;
