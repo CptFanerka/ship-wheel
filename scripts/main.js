@@ -197,12 +197,18 @@ Hooks.once("init", () => {
         default: DEFAULT_SKIN_ID,
         onChange: () => applySkin()
     });
+
+    // API для других модулей: game.modules.get("ship-wheel").api
+    game.modules.get(MODULE_ID).api = api;
 });
 
 // Список скинов читаем один раз, когда игра готова. К моменту, когда игрок
 // откроет штурвал, он уже будет загружен.
-Hooks.once("ready", () => {
-    loadSkins();
+Hooks.once("ready", async () => {
+    await loadSkins();
+
+    // Сигнал другим модулям: API готов, список скинов уже загружен.
+    Hooks.callAll("shipWheel.ready", api);
 });
 
 // Когда другой игрок сохраняет свой пробег, обновляем открытую таблицу лидеров.
@@ -1539,3 +1545,263 @@ class SkinPicker extends HandlebarsApplicationMixin(ApplicationV2) {
         this.render();
     }
 }
+
+// --------------------------------------------------
+// API для других модулей
+// --------------------------------------------------
+//
+// game.modules.get("ship-wheel").api.createWheel(container, options) вставляет
+// штурвал в любой элемент чужого окна. Встроенный штурвал независим от
+// основного: у него своё состояние, нет таблички пробега и таблицы рулевых,
+// и он сам не поворачивает токены — модуль получает значение и решает сам.
+// Подробности и пример — в API.md.
+
+class EmbeddedWheel {
+    // Все обработчики событий вешаются с этим сигналом: destroy() снимает их разом.
+    #abort = new AbortController();
+    #options;
+    #skin;
+    #body;
+    #value;
+    #min;
+    #max;
+    #disabled;
+
+    // Состояние перетаскивания.
+    #dragging = false;
+    #lastAngle = 0;
+    #valueAtDragStart = 0;
+
+    // Звук щелчков — как у основного штурвала, но со своим счётчиком.
+    #soundTemplate = null;
+    #soundAccumulator = 0;
+    #lastSoundTime = 0;
+
+    constructor(container, options = {}) {
+        if (!(container instanceof HTMLElement)) {
+            throw new Error(`${MODULE_ID} | createWheel: container должен быть HTML-элементом`);
+        }
+
+        this.#options = {
+            value: 0,
+            min: -Infinity,
+            max: Infinity,
+            ratio: 1,
+            step: 1,
+            largeStep: 10,
+            size: 160,
+            skin: null,
+            sound: true,
+            odometer: false,
+            disabled: false,
+            onInput: null,
+            onChange: null,
+            ...options
+        };
+
+        this.#min = Number.isFinite(this.#options.min) ? this.#options.min : -Infinity;
+        this.#max = Number.isFinite(this.#options.max) ? this.#options.max : Infinity;
+        this.#value = clamp(Number(this.#options.value) || 0, this.#min, this.#max);
+        this.#disabled = Boolean(this.#options.disabled);
+
+        // Явно указанный скин, иначе тот, что выбрал игрок для основного штурвала.
+        this.#skin = skins.find((skin) => skin.id === this.#options.skin) ?? getActiveSkin();
+
+        this.element = this.#createElement();
+        container.appendChild(this.element);
+
+        if (this.#options.sound) {
+            this.#soundTemplate = new Audio(getSkinSoundPath(this.#skin));
+            this.#soundTemplate.preload = "auto";
+        }
+
+        this.#render();
+    }
+
+    // ---------- Публичные методы ----------
+
+    getValue() {
+        return this.#value;
+    }
+
+    // Программная установка значения не вызывает onInput и onChange: модуль
+    // и так знает, какое значение он поставил.
+    setValue(value) {
+        this.#value = clamp(Number(value) || 0, this.#min, this.#max);
+        this.#render();
+    }
+
+    setLimits(min, max) {
+        this.#min = Number.isFinite(min) ? min : -Infinity;
+        this.#max = Number.isFinite(max) ? max : Infinity;
+        this.#value = clamp(this.#value, this.#min, this.#max);
+        this.#render();
+    }
+
+    setDisabled(disabled) {
+        this.#disabled = Boolean(disabled);
+        this.#render();
+    }
+
+    destroy() {
+        this.#abort.abort();
+        this.element.remove();
+        if (this.#options.odometer) saveOdometer();
+    }
+
+    // ---------- Внутреннее ----------
+
+    #createElement() {
+        const { signal } = this.#abort;
+        const size = `${this.#options.size}px`;
+
+        // Внешний элемент принимает фокус и клавиши. role="slider" и aria-атрибуты
+        // нужны экранным читалкам: для них штурвал — обычный ползунок.
+        const element = document.createElement("div");
+        element.className = "ship-wheel-embedded";
+        element.tabIndex = 0;
+        element.setAttribute("role", "slider");
+        Object.assign(element.style, {
+            position: "relative",
+            width: size,
+            height: size,
+            touchAction: "none",
+            userSelect: "none",
+            outline: "none"
+        });
+
+        // Внутренний элемент — сама картинка, она и вращается.
+        this.#body = document.createElement("div");
+        Object.assign(this.#body.style, {
+            position: "absolute",
+            inset: "0",
+            backgroundImage: `url('${getSkinImagePath(this.#skin)}')`,
+            backgroundSize: "contain",
+            backgroundRepeat: "no-repeat",
+            backgroundPosition: "center"
+        });
+        element.appendChild(this.#body);
+
+        element.addEventListener("pointerdown", (event) => this.#onPointerDown(event), { signal });
+        element.addEventListener("pointermove", (event) => this.#onPointerMove(event), { signal });
+        element.addEventListener("pointerup", (event) => this.#onPointerUp(event), { signal });
+        element.addEventListener("pointercancel", (event) => this.#onPointerUp(event), { signal });
+        element.addEventListener("keydown", (event) => this.#onKeyDown(event), { signal });
+        return element;
+    }
+
+    #render() {
+        // ratio — сколько градусов поворачивается штурвал на единицу значения.
+        this.#body.style.transform = `rotate(${this.#value * this.#options.ratio}deg)`;
+        this.#body.style.cursor = this.#disabled ? "not-allowed" : (this.#dragging ? "grabbing" : "grab");
+        this.element.style.opacity = this.#disabled ? "0.5" : "1";
+
+        this.element.setAttribute("aria-valuenow", String(this.#value));
+        this.element.setAttribute("aria-disabled", String(this.#disabled));
+        if (Number.isFinite(this.#min)) this.element.setAttribute("aria-valuemin", String(this.#min));
+        if (Number.isFinite(this.#max)) this.element.setAttribute("aria-valuemax", String(this.#max));
+    }
+
+    #pointerAngle(event) {
+        // Угол указателя относительно центра штурвала, в радианах.
+        const rect = this.element.getBoundingClientRect();
+        return Math.atan2(
+            event.clientY - (rect.top + rect.height / 2),
+            event.clientX - (rect.left + rect.width / 2)
+        );
+    }
+
+    #onPointerDown(event) {
+        if (this.#disabled || event.button !== 0) return;
+        event.preventDefault();
+        this.element.focus();
+        this.element.setPointerCapture(event.pointerId);
+
+        this.#dragging = true;
+        this.#lastAngle = this.#pointerAngle(event);
+        this.#valueAtDragStart = this.#value;
+        this.#render();
+    }
+
+    #onPointerMove(event) {
+        if (!this.#dragging) return;
+
+        const angle = this.#pointerAngle(event);
+        const wheelDelta = normalizeRadians(angle - this.#lastAngle) * 180 / Math.PI;
+        this.#lastAngle = angle;
+
+        this.#changeValueBy(wheelDelta / this.#options.ratio);
+    }
+
+    #onPointerUp(event) {
+        if (!this.#dragging) return;
+        this.#dragging = false;
+        if (this.element.hasPointerCapture(event.pointerId)) {
+            this.element.releasePointerCapture(event.pointerId);
+        }
+        this.#render();
+
+        // onChange — один раз, когда игрок отпустил штурвал, и только если
+        // значение действительно изменилось.
+        if (this.#value !== this.#valueAtDragStart) this.#options.onChange?.(this.#value);
+        if (this.#options.odometer) saveOdometer();
+    }
+
+    #onKeyDown(event) {
+        if (this.#disabled) return;
+
+        // Shift — крупный шаг. Home/End — к пределам, если они заданы.
+        const step = event.shiftKey ? this.#options.largeStep : this.#options.step;
+        let target = null;
+        if (event.key === "ArrowRight" || event.key === "ArrowUp") target = this.#value + step;
+        else if (event.key === "ArrowLeft" || event.key === "ArrowDown") target = this.#value - step;
+        else if (event.key === "Home" && Number.isFinite(this.#min)) target = this.#min;
+        else if (event.key === "End" && Number.isFinite(this.#max)) target = this.#max;
+        if (target === null) return;
+
+        // Иначе стрелки прокрутят окно или переключат что-то в Foundry.
+        event.preventDefault();
+        event.stopPropagation();
+
+        const before = this.#value;
+        this.#changeValueBy(target - this.#value);
+        if (this.#value !== before) this.#options.onChange?.(this.#value);
+    }
+
+    #changeValueBy(valueDelta) {
+        const before = this.#value;
+        this.#value = clamp(this.#value + valueDelta, this.#min, this.#max);
+        if (this.#value === before) return;
+
+        // Звук и пробег считаем по реальному повороту штурвала: у предела
+        // штурвал упирается и больше не щёлкает.
+        const wheelDelta = (this.#value - before) * this.#options.ratio;
+        this.#playSound(wheelDelta);
+        if (this.#options.odometer) addOdometerMovement(wheelDelta);
+
+        this.#render();
+        this.#options.onInput?.(this.#value);
+    }
+
+    #playSound(wheelDelta) {
+        if (!this.#soundTemplate) return;
+        this.#soundAccumulator += Math.abs(wheelDelta);
+        const now = performance.now();
+        if (this.#soundAccumulator < SOUND_STEP || now - this.#lastSoundTime < MIN_SOUND_INTERVAL) return;
+
+        this.#lastSoundTime = now;
+        this.#soundAccumulator %= SOUND_STEP;
+        const clickSound = this.#soundTemplate.cloneNode();
+        clickSound.volume = SOUND_VOLUME_MIN + Math.random() * SOUND_VOLUME_RANGE;
+        clickSound.play().catch(() => {});
+    }
+}
+
+// Объект, который получают другие модули. Только то, что нужно для встраивания.
+const api = {
+    // Вставить штурвал в элемент. Возвращает объект EmbeddedWheel.
+    createWheel: (container, options) => new EmbeddedWheel(container, options),
+
+    // Доступные скины: id и название — для выбора скина в чужом интерфейсе.
+    getSkins: () => skins.map((skin) => ({ id: skin.id, label: getSkinLabel(skin) }))
+};
