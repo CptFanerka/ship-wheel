@@ -44,6 +44,15 @@ const ODOMETER_FLAG = "odometer";
 const ODOMETER_SAVE_DELAY = 3000;
 const DEFAULT_WHEEL_DIAMETER = 1;
 
+// Скины штурвала. Список лежит в отдельном JSON-файле, чтобы новый штурвал
+// можно было добавить без правки кода: картинка, звук и одна запись в файле.
+// Пути в нём указываются от корня модуля. Звук необязателен: если его нет,
+// играет стандартный щелчок.
+const SKINS_FILE = `modules/${MODULE_ID}/assets/skins/skins.json`;
+const DEFAULT_SKIN_ID = "classic";
+const DEFAULT_SKIN_IMAGE = "assets/wheel.webp";
+const DEFAULT_SKIN_SOUND = "assets/sounds/wheel1.mp3";
+
 // --------------------------------------------------
 // Ссылки на HTML-элементы штурвала
 // --------------------------------------------------
@@ -177,6 +186,29 @@ Hooks.once("init", () => {
         default: "auto",
         onChange: () => renderOdometer()
     });
+
+    // Выбранный скин штурвала. У каждого игрока свой (scope: "client"),
+    // в общем окне настроек не показывается (config: false) — его меняют
+    // через окно «Сменить штурвал» в судовом журнале.
+    game.settings.register(MODULE_ID, "wheelSkin", {
+        scope: "client",
+        config: false,
+        type: String,
+        default: DEFAULT_SKIN_ID,
+        onChange: () => applySkin()
+    });
+
+    // API для других модулей: game.modules.get("ship-wheel").api
+    game.modules.get(MODULE_ID).api = api;
+});
+
+// Список скинов читаем один раз, когда игра готова. К моменту, когда игрок
+// откроет штурвал, он уже будет загружен.
+Hooks.once("ready", async () => {
+    await loadSkins();
+
+    // Сигнал другим модулям: API готов, список скинов уже загружен.
+    Hooks.callAll("shipWheel.ready", api);
 });
 
 // Когда другой игрок сохраняет свой пробег, обновляем открытую таблицу лидеров.
@@ -259,8 +291,9 @@ function toggleWheel() {
 
     // Шаблон звука клонируется для каждого щелчка. Так несколько коротких
     // звуков могут накладываться друг на друга без обрыва предыдущего.
-    soundTemplate = new Audio(`modules/${MODULE_ID}/assets/sounds/wheel1.mp3`);
-    soundTemplate.preload = "auto";
+    // Звук щелчка берётся из выбранного скина (или стандартный, если у скина
+    // своего звука нет).
+    loadSkinSound();
 
     wheelElement = document.createElement("div");
     wheelBodyElement = document.createElement("div");
@@ -283,7 +316,7 @@ function toggleWheel() {
         inset: "0",
         width: "100%",
         height: "100%",
-        backgroundImage: `url('modules/${MODULE_ID}/assets/wheel.webp')`,
+        backgroundImage: `url('${getSkinImagePath()}')`,
         backgroundSize: "contain",
         backgroundRepeat: "no-repeat",
         backgroundPosition: "center",
@@ -1269,8 +1302,6 @@ function renderLeaderboard() {
         const empty = document.createElement("div");
         empty.textContent = t("Leaderboard.Empty");
         leaderboardElement.appendChild(empty);
-        positionLeaderboard();
-        return;
     }
 
     sailors.forEach(({ user, degrees }, index) => {
@@ -1304,6 +1335,9 @@ function renderLeaderboard() {
         row.append(place, name, distance);
         leaderboardElement.appendChild(row);
     });
+
+    // Кнопка выбора штурвала — внизу журнала, под списком рулевых.
+    leaderboardElement.appendChild(createSkinsButton());
 
     // Высота таблицы известна только после заполнения, поэтому сторону
     // раскрытия выбираем в самом конце.
@@ -1370,3 +1404,614 @@ function clamp(value, minimum, maximum) {
     // Универсальное ограничение числа заданным диапазоном.
     return Math.min(maximum, Math.max(minimum, value));
 }
+// --------------------------------------------------
+// Скины штурвала
+// --------------------------------------------------
+
+// Загруженный список скинов: [{ id, image, sound?, name }]. Пока файл не прочитан,
+// здесь пусто, и штурвал показывает классическую картинку.
+let skins = [];
+
+async function loadSkins() {
+    try {
+        const response = await fetch(SKINS_FILE);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+
+        // Берём только записи, у которых есть id и картинка: опечатка в одной
+        // строке файла не должна ломать весь список.
+        skins = Array.isArray(data)
+            ? data.filter((skin) => typeof skin?.id === "string" && typeof skin?.image === "string")
+            : [];
+    } catch (error) {
+        console.error(`${MODULE_ID} | Не удалось загрузить список скинов`, error);
+        ui.notifications.warn(t("Skins.LoadFailed"));
+        skins = [];
+    }
+
+    // Список мог загрузиться уже после того, как штурвал открыли.
+    applySkin();
+}
+
+function getActiveSkin() {
+    // Если выбранный скин удалили из файла, откатываемся к классическому.
+    const selectedId = game.settings.get(MODULE_ID, "wheelSkin");
+    return skins.find((skin) => skin.id === selectedId)
+        ?? skins.find((skin) => skin.id === DEFAULT_SKIN_ID)
+        ?? null;
+}
+
+function getSkinImagePath(skin = getActiveSkin()) {
+    return `modules/${MODULE_ID}/${skin?.image ?? DEFAULT_SKIN_IMAGE}`;
+}
+
+function getSkinSoundPath(skin = getActiveSkin()) {
+    // У скина может не быть своего звука — тогда стандартный щелчок штурвала.
+    const sound = typeof skin?.sound === "string" && skin.sound ? skin.sound : DEFAULT_SKIN_SOUND;
+    return `modules/${MODULE_ID}/${sound}`;
+}
+
+function loadSkinSound() {
+    // Готовим «образец» звука: при каждом щелчке он копируется через
+    // cloneNode, чтобы быстрые щелчки могли звучать одновременно.
+    soundTemplate = new Audio(getSkinSoundPath());
+    soundTemplate.preload = "auto";
+}
+
+function getSkinLabel(skin) {
+    // Название может быть строкой или объектом с переводами: { "en": ..., "ru": ... }.
+    // Ищем язык Foundry, затем английский, затем показываем id.
+    if (typeof skin.name === "string") return skin.name;
+    return skin.name?.[game.i18n.lang] ?? skin.name?.en ?? skin.id;
+}
+
+function applySkin() {
+    // Скин меняют, пока штурвал открыт: сразу обновляем и картинку, и звук.
+    // Если штурвал закрыт, всё подхватится при следующем открытии.
+    if (!wheelBodyElement) return;
+    wheelBodyElement.style.backgroundImage = `url('${getSkinImagePath()}')`;
+    loadSkinSound();
+}
+
+function createSkinsButton() {
+    // Обычная кнопка Foundry выбилась бы из стиля журнала, поэтому это div,
+    // оформленный под его текст.
+    const button = document.createElement("div");
+    button.setAttribute("role", "button");
+    button.textContent = t("Skins.Button");
+    Object.assign(button.style, {
+        marginTop: "4px",
+        paddingTop: "4px",
+        borderTop: "1px solid rgba(210, 170, 90, 0.4)",
+        textAlign: "center",
+        cursor: "pointer",
+        opacity: "0.8"
+    });
+
+    button.addEventListener("mouseenter", () => { button.style.opacity = "1"; });
+    button.addEventListener("mouseleave", () => { button.style.opacity = "0.8"; });
+    button.addEventListener("click", (event) => {
+        // Иначе клик дойдёт до таблички и свернёт журнал.
+        event.stopPropagation();
+        SkinPicker.open();
+    });
+    return button;
+}
+
+const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
+
+// Окно выбора штурвала. Сетка карточек с превью; клик по карточке сразу
+// применяет скин, а окно остаётся открытым, чтобы можно было сравнить.
+class SkinPicker extends HandlebarsApplicationMixin(ApplicationV2) {
+    static DEFAULT_OPTIONS = {
+        id: `${MODULE_ID}-skin-picker`,
+        classes: [MODULE_ID],
+        position: { width: 420, height: "auto" },
+        window: {
+            title: "SHIP_WHEEL.Skins.WindowTitle",
+            icon: "fas fa-dharmachakra"
+        },
+        actions: {
+            selectSkin: SkinPicker.#onSelectSkin
+        }
+    };
+
+    static PARTS = {
+        main: { template: `modules/${MODULE_ID}/templates/skin-picker.hbs` }
+    };
+
+    // Окно одно на клиента: повторное нажатие кнопки поднимает уже открытое.
+    static open() {
+        const existing = foundry.applications.instances.get(`${MODULE_ID}-skin-picker`);
+        if (existing) return existing.bringToFront();
+        new SkinPicker().render(true);
+    }
+
+    async _prepareContext(options) {
+        const active = getActiveSkin();
+        return {
+            skins: skins.map((skin) => ({
+                id: skin.id,
+                src: getSkinImagePath(skin),
+                label: getSkinLabel(skin),
+                active: skin.id === active?.id
+            }))
+        };
+    }
+
+    static async #onSelectSkin(event, target) {
+        // Внутри действий this — это само окно.
+        await game.settings.set(MODULE_ID, "wheelSkin", target.dataset.skinId);
+        this.render();
+    }
+}
+
+// --------------------------------------------------
+// API для других модулей
+// --------------------------------------------------
+//
+// game.modules.get("ship-wheel").api.createWheel(container, options) вставляет
+// штурвал в любой элемент чужого окна. Встроенный штурвал независим от
+// основного: у него своё состояние, нет таблички пробега и таблицы рулевых,
+// и он сам не поворачивает токены — модуль получает значение и решает сам.
+// Подробности и пример — в API.md.
+
+class EmbeddedWheel {
+    // Все обработчики событий вешаются с этим сигналом: destroy() снимает их разом.
+    #abort = new AbortController();
+    #options;
+    #body;
+    #value;
+    #min;
+    #max;
+    #disabled;
+    #readOnly;
+
+    // Состояние перетаскивания. Скорость — в единицах значения в секунду.
+    #dragging = false;
+    #lastAngle = 0;
+    #lastMoveTime = 0;
+    #velocity = 0;
+    #valueAtStart = 0;
+
+    // true с момента, как игрок взялся за штурвал, и до полной остановки.
+    // Нужно, чтобы перехват докручивающегося штурвала считался тем же
+    // движением, и чтобы на каждый onStart пришёл ровно один onEnd.
+    #pending = false;
+
+    // Номер кадра анимации: инерция или плавный переход к значению.
+    // Одновременно идёт только что-то одно.
+    #frame = null;
+
+    // Звук щелчков — как у основного штурвала, но со своим счётчиком.
+    #soundTemplate = null;
+    #soundAccumulator = 0;
+    #lastSoundTime = 0;
+
+    constructor(container, options = {}) {
+        if (!(container instanceof HTMLElement)) {
+            throw new Error(`${MODULE_ID} | createWheel: container должен быть HTML-элементом`);
+        }
+
+        this.#options = {
+            value: 0,
+            min: null,
+            max: null,
+            wrap: false,
+            snap: null,
+            ratio: 1,
+            step: null,
+            largeStep: null,
+            inertia: false,
+            friction: INERTIA_FRICTION,
+            size: 160,
+            skin: null,
+            image: null,
+            sound: true,
+            odometer: false,
+            disabled: false,
+            readOnly: false,
+            onStart: null,
+            onInput: null,
+            onChange: null,
+            onEnd: null,
+            ...options
+        };
+
+        // Шаг клавиш по умолчанию: шаг фиксированных положений, если он задан, иначе 1.
+        this.#options.step ??= this.#options.snap ?? 1;
+        this.#options.largeStep ??= this.#options.step * 10;
+
+        this.#min = Number.isFinite(this.#options.min) ? this.#options.min : -Infinity;
+        this.#max = Number.isFinite(this.#options.max) ? this.#options.max : Infinity;
+        this.#value = this.#normalize(Number(this.#options.value) || 0);
+        this.#disabled = Boolean(this.#options.disabled);
+        this.#readOnly = Boolean(this.#options.readOnly);
+
+        // Картинка и звук: явно переданные пути, иначе из скина. Скин — указанный
+        // в опциях, иначе тот, что игрок выбрал для основного штурвала.
+        const skin = skins.find((entry) => entry.id === this.#options.skin) ?? getActiveSkin();
+        const image = this.#options.image ?? getSkinImagePath(skin);
+
+        this.element = this.#createElement(image);
+        container.appendChild(this.element);
+
+        const sound = this.#options.sound;
+        if (sound) {
+            this.#soundTemplate = new Audio(typeof sound === "string" ? sound : getSkinSoundPath(skin));
+            this.#soundTemplate.preload = "auto";
+        }
+
+        this.#render();
+    }
+
+    // ---------- Публичные методы ----------
+
+    getValue() {
+        return this.#value;
+    }
+
+    // Программная установка значения не вызывает колбэки: модуль и так знает,
+    // какое значение поставил. animate: true — плавный поворот, например чтобы
+    // показать движение штурвала, пришедшее от другого игрока.
+    setValue(value, { animate = false } = {}) {
+        const target = this.#normalize(Number(value) || 0);
+        this.#stopFrame();
+        if (animate) {
+            this.#animateTo(target, { silent: true });
+            return;
+        }
+        this.#value = target;
+        this.#render();
+    }
+
+    setLimits(min, max) {
+        this.#min = Number.isFinite(min) ? min : -Infinity;
+        this.#max = Number.isFinite(max) ? max : Infinity;
+        this.#value = this.#normalize(this.#value);
+        this.#render();
+    }
+
+    setDisabled(disabled) {
+        this.#disabled = Boolean(disabled);
+        if (this.#disabled) this.#cancelInteraction();
+        this.#render();
+    }
+
+    setReadOnly(readOnly) {
+        this.#readOnly = Boolean(readOnly);
+        if (this.#readOnly) this.#cancelInteraction();
+        this.#render();
+    }
+
+    destroy() {
+        this.#stopFrame();
+        this.#abort.abort();
+        this.element.remove();
+        if (this.#options.odometer) saveOdometer();
+    }
+
+    // ---------- Значение ----------
+
+    get #wraps() {
+        // Кольцевой режим работает только при заданных пределах: значение
+        // проходит через край и появляется с другой стороны (359° → 0°).
+        return this.#options.wrap && Number.isFinite(this.#min) && Number.isFinite(this.#max) && this.#max > this.#min;
+    }
+
+    #normalize(value) {
+        if (!this.#wraps) return clamp(value, this.#min, this.#max);
+        const range = this.#max - this.#min;
+        return this.#min + ((((value - this.#min) % range) + range) % range);
+    }
+
+    #snapped(value) {
+        // Ближайшее фиксированное положение. Сетка отсчитывается от min, если он
+        // задан: при min = 5 и snap = 10 положения будут 5, 15, 25…
+        const snap = this.#options.snap;
+        if (!(snap > 0)) return this.#normalize(value);
+        const base = Number.isFinite(this.#min) ? this.#min : 0;
+        return this.#normalize(base + Math.round((value - base) / snap) * snap);
+    }
+
+    #distance(from, to) {
+        // Насколько повернуть от from к to. В кольцевом режиме — по короткой
+        // дуге: от 350° к 10° это +20°, а не −340°.
+        let delta = to - from;
+        if (this.#wraps) {
+            const range = this.#max - this.#min;
+            delta = ((((delta + range / 2) % range) + range) % range) - range / 2;
+        }
+        return delta;
+    }
+
+    // Единственное место, где значение меняется от действий игрока или анимации.
+    // Возвращает true, если штурвал действительно повернулся (не упёрся в предел).
+    #move(valueDelta, source, { silent = false } = {}) {
+        const before = this.#value;
+        this.#value = this.#normalize(before + valueDelta);
+
+        // В кольцевом режиме штурвал никогда не упирается, поэтому реальный
+        // поворот равен запрошенному. Иначе — сколько вышло до предела.
+        const delta = this.#wraps ? valueDelta : this.#value - before;
+        if (delta === 0) return false;
+
+        // Звук и пробег — по повороту самого штурвала, с учётом ratio.
+        const wheelDelta = delta * this.#options.ratio;
+        this.#playSound(wheelDelta);
+        if (this.#options.odometer) addOdometerMovement(wheelDelta);
+
+        this.#render();
+        if (!silent) this.#options.onInput?.(this.#value, { delta, source });
+        return true;
+    }
+
+    // ---------- Отрисовка ----------
+
+    #createElement(image) {
+        const { signal } = this.#abort;
+        const autoSize = this.#options.size === "auto";
+        const size = `${this.#options.size}px`;
+
+        // Внешний элемент принимает фокус и клавиши. role="slider" и aria-атрибуты
+        // нужны экранным читалкам: для них штурвал — обычный ползунок.
+        const element = document.createElement("div");
+        element.className = "ship-wheel-embedded";
+        element.setAttribute("role", "slider");
+        Object.assign(element.style, {
+            position: "relative",
+            // size: "auto" — штурвал занимает всю ширину контейнера и остаётся круглым.
+            width: autoSize ? "100%" : size,
+            height: autoSize ? "auto" : size,
+            aspectRatio: "1",
+            touchAction: "none",
+            userSelect: "none",
+            outline: "none"
+        });
+
+        // Внутренний элемент — сама картинка, она и вращается.
+        this.#body = document.createElement("div");
+        Object.assign(this.#body.style, {
+            position: "absolute",
+            inset: "0",
+            backgroundImage: `url('${image}')`,
+            backgroundSize: "contain",
+            backgroundRepeat: "no-repeat",
+            backgroundPosition: "center"
+        });
+        element.appendChild(this.#body);
+
+        element.addEventListener("pointerdown", (event) => this.#onPointerDown(event), { signal });
+        element.addEventListener("pointermove", (event) => this.#onPointerMove(event), { signal });
+        element.addEventListener("pointerup", (event) => this.#onPointerUp(event), { signal });
+        element.addEventListener("pointercancel", (event) => this.#onPointerUp(event), { signal });
+        element.addEventListener("keydown", (event) => this.#onKeyDown(event), { signal });
+        return element;
+    }
+
+    #render() {
+        const interactive = !this.#disabled && !this.#readOnly;
+
+        // ratio — сколько градусов поворачивается штурвал на единицу значения.
+        this.#body.style.transform = `rotate(${this.#value * this.#options.ratio}deg)`;
+        this.#body.style.cursor = !interactive ? "default" : (this.#dragging ? "grabbing" : "grab");
+        // Выключенный штурвал тускнеет. «Только смотреть» выглядит как обычный —
+        // так удобно показывать чужой штурвал.
+        this.element.style.opacity = this.#disabled ? "0.5" : "1";
+        this.element.tabIndex = interactive ? 0 : -1;
+
+        this.element.setAttribute("aria-valuenow", String(this.#value));
+        this.element.setAttribute("aria-disabled", String(this.#disabled));
+        this.element.setAttribute("aria-readonly", String(this.#readOnly));
+        if (Number.isFinite(this.#min)) this.element.setAttribute("aria-valuemin", String(this.#min));
+        if (Number.isFinite(this.#max)) this.element.setAttribute("aria-valuemax", String(this.#max));
+    }
+
+    // ---------- Указатель ----------
+
+    #pointerAngle(event) {
+        // Угол указателя относительно центра штурвала, в радианах.
+        const rect = this.element.getBoundingClientRect();
+        return Math.atan2(
+            event.clientY - (rect.top + rect.height / 2),
+            event.clientX - (rect.left + rect.width / 2)
+        );
+    }
+
+    #onPointerDown(event) {
+        if (this.#disabled || this.#readOnly || event.button !== 0) return;
+        event.preventDefault();
+        this.element.focus();
+        this.element.setPointerCapture(event.pointerId);
+
+        // Схватили штурвал на ходу — инерция или доводка останавливаются, а
+        // начало прошлого движения не теряется: onChange сообщит путь целиком.
+        this.#stopFrame();
+        const continuing = this.#pending;
+        if (!continuing) this.#valueAtStart = this.#value;
+        this.#pending = true;
+
+        this.#dragging = true;
+        this.#lastAngle = this.#pointerAngle(event);
+        this.#lastMoveTime = performance.now();
+        this.#velocity = 0;
+        this.#render();
+        // Перехват — продолжение того же движения, второй onStart не нужен.
+        if (!continuing) this.#options.onStart?.(this.#value);
+    }
+
+    #onPointerMove(event) {
+        if (!this.#dragging) return;
+
+        const angle = this.#pointerAngle(event);
+        const wheelDelta = normalizeRadians(angle - this.#lastAngle) * 180 / Math.PI;
+        const now = performance.now();
+        const elapsed = Math.max((now - this.#lastMoveTime) / 1000, 1 / 240);
+        this.#lastAngle = angle;
+        this.#lastMoveTime = now;
+
+        const valueDelta = wheelDelta / this.#options.ratio;
+        // Сглаживаем скорость так же, как основной штурвал: шум событий указателя
+        // иначе делал бы инерцию дёрганой.
+        this.#velocity = this.#velocity * 0.65 + (valueDelta / elapsed) * 0.35;
+        this.#move(valueDelta, "pointer");
+    }
+
+    #onPointerUp(event) {
+        if (!this.#dragging) return;
+        this.#dragging = false;
+        if (this.element.hasPointerCapture(event.pointerId)) {
+            this.element.releasePointerCapture(event.pointerId);
+        }
+        this.#render();
+
+        // Если перед отпусканием указатель стоял на месте, крутить дальше нечего.
+        const stillMoving = performance.now() - this.#lastMoveTime < 100;
+        const wheelSpeed = Math.abs(this.#velocity * this.#options.ratio);
+        if (this.#options.inertia && stillMoving && wheelSpeed >= INERTIA_START_SPEED) {
+            this.#startInertia();
+        } else {
+            this.#settle();
+        }
+    }
+
+    #cancelInteraction() {
+        // Штурвал выключили посреди вращения: отпускаем его. onChange не
+        // сообщаем — движение прервано, — но onEnd обязателен в паре с onStart.
+        this.#dragging = false;
+        this.#stopFrame();
+        if (this.#pending) {
+            this.#pending = false;
+            this.#options.onEnd?.(this.#value);
+        }
+    }
+
+    // ---------- Клавиши ----------
+
+    #onKeyDown(event) {
+        if (this.#disabled || this.#readOnly) return;
+
+        // Shift — крупный шаг. Home/End — к пределам, если они есть и значение
+        // не кольцевое (у кольца нет «края»).
+        const step = event.shiftKey ? this.#options.largeStep : this.#options.step;
+        let delta = null;
+        if (event.key === "ArrowRight" || event.key === "ArrowUp") delta = step;
+        else if (event.key === "ArrowLeft" || event.key === "ArrowDown") delta = -step;
+        else if (event.key === "Home" && Number.isFinite(this.#min) && !this.#wraps) delta = this.#min - this.#value;
+        else if (event.key === "End" && Number.isFinite(this.#max) && !this.#wraps) delta = this.#max - this.#value;
+        if (delta === null) return;
+
+        // Иначе стрелки прокрутят окно или переключат что-то в Foundry.
+        event.preventDefault();
+        event.stopPropagation();
+
+        // Если штурвал ещё докручивался после отпускания, останавливаем его;
+        // onChange сообщит путь от начала того движения.
+        this.#stopFrame();
+        const wasPending = this.#pending;
+        const from = wasPending ? this.#valueAtStart : this.#value;
+        this.#pending = false;
+
+        // С фиксированными положениями клавиши переводят ровно на соседнее.
+        const target = this.#snapped(this.#value + delta);
+        this.#move(this.#distance(this.#value, target), "keyboard");
+        if (this.#value !== from) this.#options.onChange?.(this.#value, { from });
+        if (wasPending) this.#options.onEnd?.(this.#value);
+    }
+
+    // ---------- Инерция и доводка ----------
+
+    #startInertia() {
+        let lastTime = performance.now();
+        const tick = (now) => {
+            const elapsed = Math.min((now - lastTime) / 1000, 0.05);
+            lastTime = now;
+
+            const moved = this.#move(this.#velocity * elapsed, "inertia");
+            this.#velocity *= Math.exp(-this.#options.friction * elapsed);
+
+            // Остановка: упёрлись в предел или скорость упала до порога.
+            const wheelSpeed = Math.abs(this.#velocity * this.#options.ratio);
+            if (!moved || wheelSpeed < INERTIA_STOP_SPEED) {
+                this.#frame = null;
+                this.#settle();
+                return;
+            }
+            this.#frame = requestAnimationFrame(tick);
+        };
+        this.#frame = requestAnimationFrame(tick);
+    }
+
+    #settle() {
+        // После отпускания (или конца инерции) доводим до ближайшего
+        // фиксированного положения, если они заданы, и только потом сообщаем
+        // итог через onChange.
+        const target = this.#snapped(this.#value);
+        if (target !== this.#value) {
+            this.#animateTo(target, { source: "snap", done: () => this.#finish() });
+        } else {
+            this.#finish();
+        }
+    }
+
+    #finish() {
+        this.#pending = false;
+        if (this.#value !== this.#valueAtStart) {
+            this.#options.onChange?.(this.#value, { from: this.#valueAtStart });
+        }
+        this.#options.onEnd?.(this.#value);
+        if (this.#options.odometer) saveOdometer();
+    }
+
+    #animateTo(target, { source = "animation", silent = false, done = null } = {}) {
+        // Плавное приближение: за каждый кадр проходим часть оставшегося пути.
+        // Через ~0,3 с разница становится незаметной, и значение встаёт точно.
+        let lastTime = performance.now();
+        const tick = (now) => {
+            const elapsed = Math.min((now - lastTime) / 1000, 0.05);
+            lastTime = now;
+
+            const remaining = this.#distance(this.#value, target);
+            if (Math.abs(remaining) < 0.01) {
+                this.#move(remaining, source, { silent });
+                this.#value = target;
+                this.#render();
+                this.#frame = null;
+                done?.();
+                return;
+            }
+            this.#move(remaining * Math.min(1, elapsed * 12), source, { silent });
+            this.#frame = requestAnimationFrame(tick);
+        };
+        this.#frame = requestAnimationFrame(tick);
+    }
+
+    #stopFrame() {
+        if (this.#frame !== null) cancelAnimationFrame(this.#frame);
+        this.#frame = null;
+    }
+
+    // ---------- Звук ----------
+
+    #playSound(wheelDelta) {
+        if (!this.#soundTemplate) return;
+        this.#soundAccumulator += Math.abs(wheelDelta);
+        const now = performance.now();
+        if (this.#soundAccumulator < SOUND_STEP || now - this.#lastSoundTime < MIN_SOUND_INTERVAL) return;
+
+        this.#lastSoundTime = now;
+        this.#soundAccumulator %= SOUND_STEP;
+        const clickSound = this.#soundTemplate.cloneNode();
+        clickSound.volume = SOUND_VOLUME_MIN + Math.random() * SOUND_VOLUME_RANGE;
+        clickSound.play().catch(() => {});
+    }
+}
+
+// Объект, который получают другие модули. Только то, что нужно для встраивания.
+const api = {
+    // Вставить штурвал в элемент. Возвращает объект EmbeddedWheel.
+    createWheel: (container, options) => new EmbeddedWheel(container, options),
+
+    // Доступные скины: id и название — для выбора скина в чужом интерфейсе.
+    getSkins: () => skins.map((skin) => ({ id: skin.id, label: getSkinLabel(skin) }))
+};

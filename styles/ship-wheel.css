@@ -1,0 +1,31 @@
+/* Окно выбора штурвала: сетка карточек с превью. */
+.ship-wheel-skins {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: 8px;
+  padding: 8px;
+}
+
+.ship-wheel-skin {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  height: auto;
+  padding: 8px;
+  border: 2px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.ship-wheel-skin img {
+  width: 90px;
+  height: 90px;
+  object-fit: contain;
+  border: none;
+}
+
+/* Выбранный штурвал выделяется латунной рамкой — в цвет таблички пробега. */
+.ship-wheel-skin.active {
+  border-color: rgb(210, 170, 90);
+}

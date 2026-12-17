@@ -2,7 +2,7 @@
   "id": "ship-wheel",
   "title": "Ship Wheel",
   "description": "Interactive ship wheel for rotating tokens.",
-  "version": "0.3.1",
+  "version": "0.5.0",
   "authors": [
     {
       "name": "SnowKorshun",
@@ -15,6 +15,9 @@
   },
   "esmodules": [
     "scripts/main.js"
+  ],
+  "styles": [
+    "styles/ship-wheel.css"
   ],
   "languages": [
     {
