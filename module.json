@@ -1,12 +1,15 @@
 {
   "id": "ship-wheel",
   "title": "Ship Wheel",
-  "description": "Interactive ship wheel for rotating tokens.",
+  "description": "Take the helm! An interactive ship wheel that steers a token: spin it to turn the ship, track your crew's mileage in the Helmsmen's Logbook, and pick a wheel skin.",
   "version": "0.5.0",
   "authors": [
     {
       "name": "SnowKorshun",
       "discord": "snowkorshun"
+    },
+    {
+      "name": "Nerka"
     }
   ],
   "compatibility": {
@@ -20,23 +23,14 @@
     "styles/ship-wheel.css"
   ],
   "languages": [
-    {
-      "lang": "en",
-      "name": "English",
-      "path": "lang/en.json"
-    },
-    {
-      "lang": "uk",
-      "name": "Українська",
-      "path": "lang/uk.json"
-    },
-    {
-      "lang": "ru",
-      "name": "Русский",
-      "path": "lang/ru.json"
-    }
+    { "lang": "en", "name": "English", "path": "lang/en.json" },
+    { "lang": "uk", "name": "Українська", "path": "lang/uk.json" },
+    { "lang": "ru", "name": "Русский", "path": "lang/ru.json" }
   ],
   "url": "https://github.com/trpg-archive/ship-wheel",
   "manifest": "https://github.com/trpg-archive/ship-wheel/releases/latest/download/module.json",
-  "download": "https://github.com/trpg-archive/ship-wheel/releases/latest/download/ship-wheel.zip"
+  "download": "https://github.com/trpg-archive/ship-wheel/releases/latest/download/ship-wheel.zip",
+  "readme": "https://github.com/trpg-archive/ship-wheel#readme",
+  "bugs": "https://github.com/trpg-archive/ship-wheel/issues",
+  "license": "LICENSE"
 }

@@ -84,3 +84,7 @@ zip -r ship-wheel.zip module.json scripts assets lang templates styles
 ```
 
 Attach `ship-wheel.zip` and `module.json` to a GitHub release. The manifest URL always points to the latest release.
+
+## License & credits
+Code: MIT License (see LICENSE).
+Art: SnowKorshun, all rights reserved (see LICENSE-ASSETS.md).
