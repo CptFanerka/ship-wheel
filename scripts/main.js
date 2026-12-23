@@ -166,7 +166,13 @@ let lastSoundTime = 0;
 // odometerElement — латунная табличка под штурвалом с собственным пробегом.
 // leaderboardElement — раскрывающийся по клику список всех рулевых.
 let odometerElement = null;
-let odometerTextElement = null;
+// Цифры пробега рисуются на холсте, а не текстом. Изменение текста на
+// странице заставляет браузер пересчитывать стили всей страницы Foundry, и
+// при обновлении каждый кадр это роняло FPS в разы. Рисование на холсте —
+// это только пиксели: структура страницы не меняется.
+let odometerCanvas = null;
+// Что сейчас нарисовано на холсте — чтобы не перерисовывать то же самое.
+let odometerCanvasText = null;
 let leaderboardElement = null;
 
 // Путь проходит три стадии: unsaved — накручено, но ещё не отправлено;
@@ -471,11 +477,13 @@ function toggleWheel() {
         renderOdometerNow();
     });
 
-    // Отдельный span для цифр: при обновлении меняем только его текст,
-    // а таблица лидеров остаётся нетронутой.
-    odometerTextElement = document.createElement("span");
+    // Холст для цифр. display: block убирает лишний отступ снизу, который
+    // браузер оставляет у строчных элементов.
+    odometerCanvas = document.createElement("canvas");
+    odometerCanvas.style.display = "block";
+    odometerCanvasText = null;
 
-    odometerElement.append(odometerTextElement, leaderboardElement);
+    odometerElement.append(odometerCanvas, leaderboardElement);
 
     // Сначала собираем структуру элементов, затем добавляем её на страницу.
     wheelElement.append(wheelBodyElement, handleElement, resizeElement, odometerElement);
@@ -499,7 +507,8 @@ function closeWheel() {
     wheelBodyElement = null;
     handleElement = null;
     odometerElement = null;
-    odometerTextElement = null;
+    odometerCanvas = null;
+    odometerCanvasText = null;
     leaderboardElement = null;
     // Новый штурвал — новый журнал: старые ячейки больше не на странице.
     leaderboardOrder = null;
@@ -706,6 +715,9 @@ function resizeWheel(event) {
     handleElement.style.width = `${wheelSize * 0.15}px`;
     handleElement.style.height = `${wheelSize * 0.15}px`;
     odometerElement.style.fontSize = `${getOdometerFontSize()}px`;
+    // Размер шрифта изменился — цифры нужно перерисовать.
+    odometerCanvasText = null;
+    renderOdometer();
     positionLeaderboard();
 }
 
@@ -803,6 +815,8 @@ function finishInteraction(allowInertia) {
     // Отпускание штурвала — естественный момент записать накрученный путь.
     // Если дальше запустится инерция, её путь сохранится отдельно.
     saveOdometer();
+    // Штурвал отпущен — журнал можно обновить (если не началась инерция).
+    renderOdometer();
 
     // На внешнем хостинге короткий жест может закончиться раньше ответа о
     // блокировке. Запоминаем результат и завершим его сразу после подтверждения.
@@ -862,6 +876,8 @@ function startInertia() {
             persistFinalRotation(token, rotation, sessionId);
             rotationSessionId = null;
             saveOdometer();
+            // Инерция закончилась — обновляем журнал.
+            renderOdometer();
             return;
         }
 
@@ -1403,9 +1419,54 @@ function renderOdometer() {
 function renderOdometerNow() {
     if (!odometerElement) return;
 
-    odometerTextElement.textContent = formatDistance(getOdometerDegrees(game.user));
+    const text = formatDistance(getOdometerDegrees(game.user));
+    drawOdometer(text);
 
+    // Всё, что меняет текст на странице, — только когда штурвал стоит:
+    // подпись для экранных читалок и журнал. Во время вращения это снова
+    // заставляло бы браузер пересчитывать стили всей страницы. Когда штурвал
+    // остановится, журнал и подпись обновятся.
+    if (isWheelMoving()) return;
+    odometerElement.setAttribute("aria-label", text);
     if (leaderboardElement.style.display !== "none") renderLeaderboard();
+}
+
+function isWheelMoving() {
+    return interactionMode === "rotate" || inertiaFrame !== null;
+}
+
+function drawOdometer(text) {
+    if (!odometerCanvas || text === odometerCanvasText) return;
+    odometerCanvasText = text;
+
+    const fontSize = getOdometerFontSize();
+    const font = `${fontSize}px monospace`;
+    // На экранах с высокой плотностью пикселей рисуем в увеличенном масштабе,
+    // иначе цифры будут размытыми.
+    const ratio = window.devicePixelRatio || 1;
+    const context = odometerCanvas.getContext("2d");
+
+    context.font = font;
+    const width = Math.ceil(context.measureText(text).width);
+    const height = Math.ceil(fontSize * 1.3);
+
+    // Размер холста меняем, только когда он действительно изменился. Шрифт
+    // моноширинный, поэтому ширина зависит лишь от числа символов: это
+    // бывает редко (например, 9,9 м → 10 м), а не каждый кадр.
+    if (odometerCanvas.width !== width * ratio || odometerCanvas.height !== height * ratio) {
+        odometerCanvas.width = width * ratio;
+        odometerCanvas.height = height * ratio;
+        odometerCanvas.style.width = `${width}px`;
+        odometerCanvas.style.height = `${height}px`;
+    }
+
+    // Смена размера холста сбрасывает его настройки, поэтому задаём их каждый раз.
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, width, height);
+    context.font = font;
+    context.fillStyle = "#f3dca2";
+    context.textBaseline = "middle";
+    context.fillText(text, 0, height / 2);
 }
 
 function renderLeaderboard() {
