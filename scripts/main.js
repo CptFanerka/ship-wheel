@@ -115,6 +115,14 @@ let offsetY = 0;
 // requestAnimationFrame возвращает идентификатор кадра. По нему анимацию
 // можно отменить, например когда пользователь снова хватает штурвал.
 let inertiaFrame = null;
+
+// Номер запланированного кадра для поворота картинки штурвала.
+// Мышь присылает события чаще, чем рисуются кадры, а холст Foundry на каждое
+// событие мыши измеряет своё положение на экране. Если между этими замерами
+// менять стиль картинки, браузер вынужден каждый раз пересчитывать стили всей
+// страницы — а в Foundry это дорого. Поэтому на событии мыши только
+// запоминаем угол, а картинку поворачиваем один раз за кадр, перед отрисовкой.
+let wheelTransformFrame = null;
 let inertiaToken = null;
 let inertiaTokenRotation = null;
 let inertiaLastTime = null;
@@ -381,6 +389,9 @@ function toggleWheel() {
         backgroundRepeat: "no-repeat",
         backgroundPosition: "center",
         transform: `rotate(${wheelRotation}deg)`,
+        // Отдельный слой на видеокарте: при повороте браузер не перерисовывает
+        // картинку, а только поворачивает готовую.
+        willChange: "transform",
         cursor: "grab"
     });
 
@@ -716,7 +727,7 @@ function rotateWheel(event) {
     const measuredVelocity = deltaDegrees / elapsed;
     wheelVelocity = wheelVelocity * 0.65 + measuredVelocity * 0.35;
 
-    wheelBodyElement.style.transform = `rotate(${wheelRotation}deg)`;
+    scheduleWheelTransform();
     addSoundMovement(deltaDegrees);
     // Пробег считаем всегда — даже без выделенного токена важно само вращение.
     addOdometerMovement(deltaDegrees);
@@ -732,6 +743,16 @@ function rotateWheel(event) {
             broadcastRotation(activeToken, activeTokenRotation, false, rotationSessionId);
         }
     }
+}
+
+function scheduleWheelTransform() {
+    // Сколько бы событий мыши ни пришло за кадр, картинка повернётся один раз —
+    // на последний угол.
+    if (wheelTransformFrame !== null) return;
+    wheelTransformFrame = requestAnimationFrame(() => {
+        wheelTransformFrame = null;
+        if (wheelBodyElement) wheelBodyElement.style.transform = `rotate(${wheelRotation}deg)`;
+    });
 }
 
 function dragWheel(event) {
@@ -1719,6 +1740,10 @@ class EmbeddedWheel {
     // Одновременно идёт только что-то одно.
     #frame = null;
 
+    // Номер кадра для отрисовки после движения мыши. Как и у основного
+    // штурвала, картинку поворачиваем не чаще раза за кадр.
+    #renderFrame = null;
+
     // Звук щелчков — как у основного штурвала, но со своим счётчиком.
     #soundTemplate = null;
     #soundAccumulator = 0;
@@ -1822,6 +1847,7 @@ class EmbeddedWheel {
 
     destroy() {
         this.#stopFrame();
+        if (this.#renderFrame !== null) cancelAnimationFrame(this.#renderFrame);
         this.#abort.abort();
         this.element.remove();
         if (this.#options.odometer) saveOdometer();
@@ -1877,7 +1903,7 @@ class EmbeddedWheel {
         this.#playSound(wheelDelta);
         if (this.#options.odometer) addOdometerMovement(wheelDelta);
 
-        this.#render();
+        this.#scheduleRender();
         if (!silent) this.#options.onInput?.(this.#value, { delta, source });
         return true;
     }
@@ -1913,7 +1939,9 @@ class EmbeddedWheel {
             backgroundImage: `url('${image}')`,
             backgroundSize: "contain",
             backgroundRepeat: "no-repeat",
-            backgroundPosition: "center"
+            backgroundPosition: "center",
+            // Отдельный слой на видеокарте: поворот без перерисовки картинки.
+            willChange: "transform"
         });
         element.appendChild(this.#body);
 
@@ -1923,6 +1951,15 @@ class EmbeddedWheel {
         element.addEventListener("pointercancel", (event) => this.#onPointerUp(event), { signal });
         element.addEventListener("keydown", (event) => this.#onKeyDown(event), { signal });
         return element;
+    }
+
+    #scheduleRender() {
+        // Сколько бы раз значение ни поменялось за кадр, рисуем один раз.
+        if (this.#renderFrame !== null) return;
+        this.#renderFrame = requestAnimationFrame(() => {
+            this.#renderFrame = null;
+            this.#render();
+        });
     }
 
     #render() {
